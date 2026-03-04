@@ -3,43 +3,36 @@
 """
 Simple tracker script
 
-This script is a small, beginner-friendly example that records daily work
-log entries into a SQLite database (`tracker.db`). It's intended as a
-learning exercise and will be extended later with a GUI and version control.
+This keeps a tiny daily log of what you worked on. It stores rows in a
+small file database next to this script called `tracker.db`.
 
-Features added here:
-- prompt for a date (defaults to today)
-- prompt for a task description
-- prompt for hours worked (or accept a percent of an 8-hour day)
-- optional free-text notes
-- save entries into a local SQLite database
+Dates are saved in `yymmdd` format (no spaces) so they are short and easy
+to read. If you haven't added an entry in a while, the script will ask
+you about the missing days so you can fill them in.
 
-Notes for beginners:
-- The database file `tracker.db` will be created next to this script.
-- `hours` is stored as a number (float). `percent_of_day` is computed from
-  `hours` using an 8-hour workday baseline.
+Run with `python tracker.py` and follow the simple prompts.
 """
 
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 import sys
+from typing import Optional, List
 
 
-# Database file path (placed next to this script)
+# Where the small database file lives (beside this script)
 DB_FILE = Path(__file__).parent / "tracker.db"
 
 
 def init_db(db_path: Path):
-    """Create the `logs` table if it doesn't already exist.
-
-    The table contains columns for date, task description, hours worked,
-    percent of an 8-hour day, free-text notes, and a timestamp of creation.
+    # Make the table if it is not already there.
+    # The table keeps: date, task, hours, optional notes, and when it was made.
+    """
+    Create the `logs` table if it doesn't already exist.
+    The simplified schema stores `hours` only (no percent column).
     """
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
-
-    # Create table with helpful columns for tracking work
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS logs (
@@ -47,27 +40,24 @@ def init_db(db_path: Path):
             entry_date TEXT NOT NULL,
             task TEXT,
             hours REAL,
-            percent REAL,
             notes TEXT,
             created_at TEXT NOT NULL
         )
         """
     )
-
     conn.commit()
     conn.close()
 
 
-def save_entry(db_path: Path, entry_date: str, task: str, hours: float, percent: float, notes: str):
-    """Insert a new log row and return the row id.
-
-    Parameters are simple Python types so beginners can follow the flow.
-    """
+def save_entry(db_path: Path, entry_date: str, task: str, hours: float, notes: str):
+    # Save one row into the database and return the new row id.
+    # entry_date should be a short string like '260304' (yymmdd).
+    """Insert a new log row and return the row id."""
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO logs (entry_date, task, hours, percent, notes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (entry_date, task, hours, percent, notes, datetime.utcnow().isoformat()),
+        "INSERT INTO logs (entry_date, task, hours, notes, created_at) VALUES (?, ?, ?, ?, ?)",
+        (entry_date, task, hours, notes, datetime.utcnow().isoformat()),
     )
     conn.commit()
     rowid = cur.lastrowid
@@ -75,74 +65,128 @@ def save_entry(db_path: Path, entry_date: str, task: str, hours: float, percent:
     return rowid
 
 
-def prompt_date(prompt: str = "Enter date (YYYY-MM-DD) [default: today]: ") -> str:
-    """Ask the user for a date and return an ISO date string.
+def _parse_entry_date(value: Optional[str]) -> Optional[date]:
+    # Try to turn a stored date string into a real date object.
+    # We accept short form yymmdd (example: 260304) or full ISO dates.
+    """Try to parse stored entry date into a date object.
 
-    If the user presses Enter without typing a date, today's date is used.
+    Accepts `yymmdd` (e.g. 260304) or ISO `YYYY-MM-DD`. Returns None if
+    parsing fails.
     """
-    s = input(prompt).strip()
-    if not s:
-        return date.today().isoformat()
+    if not value:
+        return None
+    for fmt in ("%y%m%d", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
     try:
-        # We expect the form YYYY-MM-DD for simplicity
-        parsed = datetime.strptime(s, "%Y-%m-%d").date()
-        return parsed.isoformat()
-    except ValueError:
-        print("Invalid date format. Using today's date.")
-        return date.today().isoformat()
+        return datetime.fromisoformat(value).date()
+    except Exception:
+        return None
 
 
-def prompt_hours_or_percent() -> tuple[float, float]:
-    """Prompt the user to provide either hours worked or percent of 8 hours.
+def get_last_entry_date(db_path: Path) -> Optional[date]:
+    # Look up the newest row and give back its date as a date object.
+    """Return the date of the most recent entry, or None if no rows exist."""
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("SELECT entry_date, created_at FROM logs ORDER BY id DESC LIMIT 1")
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+    entry_date_str, created_at = row
+    d = _parse_entry_date(entry_date_str)
+    if d:
+        return d
+    try:
+        return datetime.fromisoformat(created_at).date()
+    except Exception:
+        return None
 
-    Returns a tuple: (hours, percent_of_day). Both are floats.
+
+def _format_yymmdd(d: date) -> str:
+    # Make a short date string with two-digit year, month, day: yymmdd
+    return d.strftime("%y%m%d")
+
+
+def prompt_hours_or_percent() -> float:
+    # Ask the user for either hours or a percent number.
+    # If they type 0..10 we treat that as hours. If they type a bigger
+    # number we treat that as a percent of an 8-hour day (e.g. 75 -> 6 hours).
+    """Prompt for a single numeric value and return hours (float).
+
+    Rules:
+    - If user enters a value between 0 and 10 (inclusive) it is treated as
+      hours and returned directly.
+    - If user enters a value greater than 10 it is treated as a percent
+      (e.g. 75 means 75% of an 8-hour day); hours = percent/100 * 8.
+    - Negative values are rejected and the prompt repeats.
     """
-    # First, try to get hours directly
-    s = input("Hours worked (e.g., 3.5) [leave blank to enter percent instead]: ").strip()
-    if s:
-        try:
-            hours = float(s)
-            percent = (hours / 8.0) * 100.0
-            return hours, percent
-        except ValueError:
-            print("Couldn't parse hours. We'll ask for percent next.")
-
-    # If hours were not provided or invalid, ask for percent of an 8-hour day
     while True:
-        p = input("Percent of an 8-hour day (0-100): ").strip()
+        s = input("Enter number (0-10 for hours, >10 for percent of 8 hours): ").strip()
         try:
-            percent = float(p)
-            hours = (percent / 100.0) * 8.0
-            return hours, percent
+            v = float(s)
         except ValueError:
-            print("Invalid percent. Try again with a number like 75 or 100.")
+            print("Please enter a numeric value.")
+            continue
+
+        if v < 0:
+            print("Negative values are not allowed. Try again.")
+            continue
+
+        if v <= 10.0:
+            return v
+        else:
+            percent = v
+            hours = (percent / 100.0) * 8.0
+            return hours
 
 
 def main():
-    """Main interactive entry point.
-
-    This function walks a beginner through the prompts, computes any
-    derived values, initializes the database, and saves the entry.
-    """
+    # This is the short, friendly entry loop.
+    # It decides which dates we should ask about and then asks for each one.
     print("Tracker - record a daily work log entry")
 
-    # Ask for the date (default today)
-    entry_date = prompt_date()
-
-    # Ask for the task description (short text describing the work)
-    task = input("Task description (what did you work on?): ").strip()
-
-    # Get hours and percent (user can enter either)
-    hours, percent = prompt_hours_or_percent()
-
-    # Optional free-text notes for anything extra the user wants to store
-    notes = input("Optional notes (press Enter to skip): ").strip()
-
-    # Ensure the DB and table exist, then save the row
     init_db(DB_FILE)
-    rowid = save_entry(DB_FILE, entry_date, task, hours, percent, notes)
 
-    print(f"\nSaved entry id={rowid} for date {entry_date} into {DB_FILE}")
+    last = get_last_entry_date(DB_FILE)
+    today = date.today()
+
+    # Make a list of dates we will ask about.
+    dates_to_prompt: List[date] = []
+    if last is None:
+        # No previous rows, only ask about today
+        dates_to_prompt = [today]
+    else:
+        if last < today:
+            # We missed some days. Ask for each missing day in order.
+            cur = last + timedelta(days=1)
+            while cur <= today:
+                dates_to_prompt.append(cur)
+                cur = cur + timedelta(days=1)
+        else:
+            # Already have an entry for today, but still allow adding another
+            dates_to_prompt = [today]
+
+    for d in dates_to_prompt:
+        dlabel = _format_yymmdd(d)
+        if d < today:
+            # For past days allow skipping if user doesn't want to fill them
+            choice = input(f"Add entry for {dlabel}? [Y/n]: ").strip().lower()
+            if choice and choice.startswith("n"):
+                print(f"Skipping {dlabel}.")
+                continue
+
+        # Short header so the user knows which date they are entering.
+        print(f"\n--- Entry for {dlabel} ---")
+        task = input("Task description (what did you work on?): ").strip()
+        hours = prompt_hours_or_percent()
+        notes = input("Optional notes (press Enter to skip): ").strip()
+
+        rowid = save_entry(DB_FILE, dlabel, task, hours, notes)
+        print(f"Saved entry id={rowid} for date {dlabel} into {DB_FILE}")
 
 
 if __name__ == "__main__":
