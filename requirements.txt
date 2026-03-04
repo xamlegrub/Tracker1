@@ -1,2 +1,2 @@
-# Add Python dependencies here, e.g.:
+# Add Python dependencies here
 # sqlite3 is in the standard library and does not need listing.

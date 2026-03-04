@@ -20,8 +20,22 @@ import sys
 from typing import Optional, List
 
 
-# Where the small database file lives (beside this script)
+# Database file path (placed next to this script)
 DB_FILE = Path(__file__).parent / "tracker.db"
+
+
+# If True the script writes a human-readable text snapshot of the DB each run.
+# Set to False to disable this automatic export.
+EXPORT_TEXT = False
+EXPORT_CSV = False
+EXPORT_JSON = False
+GENERATE_REPORTS = False
+
+EXPORT_PATH = Path(__file__).parent / "tracker_export.txt"
+EXPORT_CSV_PATH = Path(__file__).parent / "tracker_export.csv"
+EXPORT_JSON_PATH = Path(__file__).parent / "tracker_export.json"
+# Generate simple reports (daily totals, weekly/monthly aggregates, overtime alerts)
+REPORT_PATH = Path(__file__).parent / "tracker_reports.txt"
 
 
 def init_db(db_path: Path):
@@ -84,6 +98,7 @@ def _parse_entry_date(value: Optional[str]) -> Optional[date]:
         return datetime.fromisoformat(value).date()
     except Exception:
         return None
+    
 
 
 def get_last_entry_date(db_path: Path) -> Optional[date]:
@@ -109,6 +124,127 @@ def get_last_entry_date(db_path: Path) -> Optional[date]:
 def _format_yymmdd(d: date) -> str:
     # Make a short date string with two-digit year, month, day: yymmdd
     return d.strftime("%y%m%d")
+
+
+def export_db_to_text(db_path: Path, out_path: Path):
+    """Write a simple human-readable dump of the `logs` table to a text file.
+
+    This is intentionally simple: one row per line with key fields, easy
+    for a beginner to open and read.
+    """
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute('SELECT id, entry_date, task, hours, notes, created_at FROM logs ORDER BY id')
+    rows = cur.fetchall()
+    conn.close()
+
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write('Tracker DB export\n')
+        f.write(f'Generated: {datetime.utcnow().isoformat()} UTC\n')
+        f.write('-' * 40 + '\n')
+        for r in rows:
+            id_, entry_date, task, hours, notes, created_at = r
+            f.write(f'ID: {id_}  Date: {entry_date}  Task: {task}\n')
+            f.write(f'  Hours: {hours}  Notes: {notes}  Created: {created_at}\n')
+            f.write('-' * 40 + '\n')
+
+
+def export_db_to_csv(db_path: Path, out_path: Path):
+    """Export the logs table to CSV."""
+    import csv
+
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute('SELECT id, entry_date, task, hours, notes, created_at FROM logs ORDER BY id')
+    rows = cur.fetchall()
+    conn.close()
+
+    with open(out_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['id', 'entry_date', 'task', 'hours', 'notes', 'created_at'])
+        for r in rows:
+            writer.writerow(r)
+
+
+def export_db_to_json(db_path: Path, out_path: Path):
+    """Export the logs table to JSON (list of objects)."""
+    import json
+
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute('SELECT id, entry_date, task, hours, notes, created_at FROM logs ORDER BY id')
+    rows = cur.fetchall()
+    conn.close()
+
+    objs = []
+    for r in rows:
+        id_, entry_date, task, hours, notes, created_at = r
+        objs.append({
+            'id': id_,
+            'entry_date': entry_date,
+            'task': task,
+            'hours': hours,
+            'notes': notes,
+            'created_at': created_at,
+        })
+
+    with open(out_path, 'w', encoding='utf-8') as f:
+        json.dump(objs, f, indent=2)
+
+
+def generate_reports(db_path: Path, out_path: Path):
+    """Generate simple reports: daily totals, weekly/monthly aggregates, and overtime alerts."""
+    from collections import defaultdict
+
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute('SELECT entry_date, hours FROM logs')
+    rows = cur.fetchall()
+    conn.close()
+
+    # Aggregate by parsed date
+    daily = defaultdict(float)
+    for entry_date, hours in rows:
+        d = _parse_entry_date(entry_date)
+        if d is None:
+            continue
+        daily[d] += float(hours or 0.0)
+
+    # Weekly and monthly aggregates
+    weekly = defaultdict(float)
+    monthly = defaultdict(float)
+    for d, h in daily.items():
+        iso = d.isocalendar()
+        week_key = f"{iso.year}-W{iso.week:02d}"
+        month_key = d.strftime('%Y-%m')
+        weekly[week_key] += h
+        monthly[month_key] += h
+
+    # Overtime alerts (days > 8 hours)
+    overtime_days = [(d, h) for d, h in sorted(daily.items()) if h > 8.0]
+
+    # Write report
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write('Tracker Reports\n')
+        f.write(f'Generated: {datetime.utcnow().isoformat()} UTC\n')
+        f.write('\nDaily totals:\n')
+        for d in sorted(daily.keys()):
+            f.write(f"{d.isoformat()}: {daily[d]:.2f} hours\n")
+
+        f.write('\nWeekly totals:\n')
+        for k in sorted(weekly.keys()):
+            f.write(f"{k}: {weekly[k]:.2f} hours\n")
+
+        f.write('\nMonthly totals:\n')
+        for k in sorted(monthly.keys()):
+            f.write(f"{k}: {monthly[k]:.2f} hours\n")
+
+        f.write('\nOvertime days (>8 hours):\n')
+        if overtime_days:
+            for d, h in overtime_days:
+                f.write(f"{d.isoformat()}: {h:.2f} hours\n")
+        else:
+            f.write('None\n')
 
 
 def prompt_hours_or_percent() -> float:
@@ -149,6 +285,7 @@ def main():
     # It decides which dates we should ask about and then asks for each one.
     print("Tracker - record a daily work log entry")
 
+
     init_db(DB_FILE)
 
     last = get_last_entry_date(DB_FILE)
@@ -187,6 +324,36 @@ def main():
 
         rowid = save_entry(DB_FILE, dlabel, task, hours, notes)
         print(f"Saved entry id={rowid} for date {dlabel} into {DB_FILE}")
+
+    # After running, optionally write exports and reports of the DB.
+    if EXPORT_TEXT:
+        try:
+            export_db_to_text(DB_FILE, EXPORT_PATH)
+            print(f"Wrote text export of DB to {EXPORT_PATH}")
+        except Exception as e:
+            print(f"Failed to write text export: {e}")
+
+    if EXPORT_CSV:
+        try:
+            export_db_to_csv(DB_FILE, EXPORT_CSV_PATH)
+            print(f"Wrote CSV export of DB to {EXPORT_CSV_PATH}")
+        except Exception as e:
+            print(f"Failed to write CSV export: {e}")
+
+    if EXPORT_JSON:
+        try:
+            export_db_to_json(DB_FILE, EXPORT_JSON_PATH)
+            print(f"Wrote JSON export of DB to {EXPORT_JSON_PATH}")
+        except Exception as e:
+            print(f"Failed to write JSON export: {e}")
+
+    if GENERATE_REPORTS:
+        try:
+            generate_reports(DB_FILE, REPORT_PATH)
+            print(f"Wrote reports to {REPORT_PATH}")
+        except Exception as e:
+            print(f"Failed to write reports: {e}")
+
 
 
 if __name__ == "__main__":

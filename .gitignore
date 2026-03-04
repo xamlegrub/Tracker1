@@ -10,3 +10,6 @@ tracker.db
 dist/
 build/
 *.egg-info/
+
+# Encrypted DB file
+
